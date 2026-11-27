@@ -357,18 +357,145 @@ return {v['run']}({v['P']})()"""
     return boot
 
 
+# ----------------------------------------------------------------------------------
+# Source-level pre-transforms, ported from LuaObfuscatorV2 (Rust):
+#   * NumericMutator   -> replace an integer literal n with (a + b) / (a - b) == n
+#   * StringEncryptor  -> XOR each string with a random multi-byte key + a runtime
+#                         decryptor. (Our port uses ONE shared decryptor instead of
+#                         a closure per string, and leaves escaped strings alone.)
+# These run on comment-free source BEFORE the chained-cipher layers wrap it, so an
+# attacker who peels every loader layer still faces encrypted strings and
+# arithmetic'd constants in the recovered source.
+# ----------------------------------------------------------------------------------
+def _num_mutate(n: int) -> str:
+    s = random.randint(1, 49)
+    if random.random() < 0.5:
+        return f"({n - s}+{s})"
+    return f"({n + s}-{s})"
+
+
+def _lua_byte_literal(data: bytes) -> str:
+    return "'" + "".join("\\" + str(b) for b in data) + "'"
+
+
+def _string_decryptor(name: str) -> str:
+    used: set = set()
+    bx = _rand_name(used)
+    a2 = _rand_name(used)
+    return (
+        f"local {name}=(function()\n"
+        f"local function {a2}(a,b)\n"
+        f"local r,p=0,1\n"
+        f"while a>0 or b>0 do local x,y=a%2,b%2 "
+        f"if x~=y then r=r+p end a=math.floor(a/2) b=math.floor(b/2) p=p*2 end\n"
+        f"return r end\n"
+        f"local {bx}=(bit32 and bit32.bxor) or {a2}\n"
+        f"return function(s,k)\n"
+        f"local o={{}}\n"
+        f"for i=1,#s do o[i]=string.char({bx}(string.byte(s,i),"
+        f"string.byte(k,(i-1)%#k+1))) end\n"
+        f"return table.concat(o) end end)()"
+    )
+
+
+def transform_source(src: str, *, numbers: bool = True, strings: bool = True) -> str:
+    """Apply the ported LuaObfuscatorV2 source transforms. Expects comment-free
+    source. String literals containing backslash escapes and long-bracket strings
+    are left untouched (safe); only plain integer literals are mutated."""
+    used: set = set()
+    dec_name = _rand_name(used) if strings else ""
+    out = []
+    any_str = False
+    i, n = 0, len(src)
+    prev = ""  # representative of the previous significant char
+    while i < n:
+        c = src[i]
+        if c == "[":  # possible long string -> copy verbatim
+            lvl = _long_bracket_len(src, i)
+            if lvl >= 0:
+                close = "]" + "=" * lvl + "]"
+                end = src.find(close, i + lvl + 2)
+                if end == -1:
+                    out.append(src[i:])
+                    break
+                out.append(src[i : end + len(close)])
+                i = end + len(close)
+                prev = "]"
+                continue
+            out.append(c)
+            i += 1
+            prev = "["
+            continue
+        if c == '"' or c == "'":  # short string
+            q = c
+            j = i + 1
+            has_bs = False
+            while j < n:
+                d = src[j]
+                if d == "\\":
+                    has_bs = True
+                    j += 2
+                    continue
+                if d == q:
+                    break
+                j += 1
+            if strings and not has_bs and j < n:
+                inner = src[i + 1 : j].encode("utf-8", "surrogateescape")
+                key = bytes(random.randint(1, 255) for _ in range(random.randint(3, 8)))
+                enc = bytes(b ^ key[k % len(key)] for k, b in enumerate(inner))
+                out.append(f"{dec_name}({_lua_byte_literal(enc)},{_lua_byte_literal(key)})")
+                any_str = True
+            else:
+                out.append(src[i : j + 1] if j < n else src[i:])
+            i = j + 1
+            prev = q
+            continue
+        if c.isdigit() and not (prev.isalnum() or prev in "_."):  # number start
+            j = i
+            while j < n and src[j].isdigit():
+                j += 1
+            nxt = src[j] if j < n else ""
+            if numbers and nxt not in ".xXeE" and not (nxt.isalnum() or nxt == "_"):
+                out.append(_num_mutate(int(src[i:j])))
+            else:
+                out.append(src[i:j])  # float/hex/scientific -> leave the digits
+            i = j
+            prev = "0"
+            continue
+        if c.isalpha() or c == "_":  # identifier -> copy whole (so digits in names are safe)
+            j = i
+            while j < n and (src[j].isalnum() or src[j] == "_"):
+                j += 1
+            out.append(src[i:j])
+            i = j
+            prev = "a"
+            continue
+        out.append(c)
+        if not c.isspace():
+            prev = c
+        i += 1
+    body = "".join(out)
+    if any_str:
+        body = _string_decryptor(dec_name) + "\n" + body
+    return body
+
+
 def obfuscate(
     source: str,
     *,
     layers: int = 3,
     anti_tamper: bool = True,
     anti_hook: bool = False,
+    encrypt_strings: bool = False,
+    mutate_numbers: bool = False,
     header: str | None = None,
     seed: int | None = None,
 ) -> str:
     if seed is not None:
         random.seed(seed)
     code = strip_comments(source)
+    if encrypt_strings or mutate_numbers:
+        code = transform_source(code, numbers=mutate_numbers, strings=encrypt_strings)
     for _ in range(max(1, layers)):
         code = obfuscate_layer(code, anti_tamper=anti_tamper, anti_hook=anti_hook)
     if header:

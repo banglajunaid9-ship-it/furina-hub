@@ -21,6 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import obf_engine  # noqa: E402
+import vm_engine  # noqa: E402
 
 PAGE = r"""<!doctype html>
 <html lang="en">
@@ -101,6 +102,20 @@ PAGE = r"""<!doctype html>
 
     <div class="row">
       <div class="opt">
+        <label>VM engine (real bytecode VM, runs before the layers)</label>
+        <select id="engine" style="width:100%;background:#0c1322;border:1px solid var(--line);
+          color:var(--ink);border-radius:10px;padding:10px 12px;font:inherit">
+          <option value="none">None &ndash; my loader only</option>
+          <option value="ib2">IronBrew2 &ndash; bytecode VM (bug-fixed)</option>
+          <option value="prometheus-weak">Prometheus Weak &ndash; VM</option>
+          <option value="prometheus-medium" selected>Prometheus Medium &ndash; VM + string-encrypt + anti-tamper</option>
+          <option value="azurevm-strong">AzureVM Strong &ndash; VM</option>
+          <option value="azurevm-hardcore">AzureVM Hardcore &ndash; VM (strongest)</option>
+        </select>
+      </div>
+    </div>
+    <div class="row">
+      <div class="opt">
         <label>Layers (more = stronger &amp; larger)</label>
         <input id="layers" type="number" min="1" max="6" value="3">
       </div>
@@ -114,6 +129,10 @@ PAGE = r"""<!doctype html>
       <span>Anti-tamper <small>&mdash; refuses to run if the payload is edited</small></span></label>
     <label class="chk"><input id="hook" type="checkbox">
       <span>Anti-hook <small>&mdash; removes the easiest dump path (safe on all executors)</small></span></label>
+    <label class="chk"><input id="encstr" type="checkbox">
+      <span>Encrypt strings <small>&mdash; XOR string literals + runtime decryptor (LuaObfuscatorV2 technique)</small></span></label>
+    <label class="chk"><input id="mutnum" type="checkbox">
+      <span>Mutate numbers <small>&mdash; turn number literals into arithmetic (LuaObfuscatorV2 technique)</small></span></label>
 
     <div class="bar">
       <button id="go" class="btn" disabled>Protect script</button>
@@ -163,7 +182,9 @@ $("go").onclick=async()=>{
     const res=await fetch("/obfuscate",{method:"POST",headers:{"Content-Type":"application/json"},
       body:JSON.stringify({
         source, name:$("name").value, layers:+$("layers").value,
-        antiTamper:$("tamper").checked, antiHook:$("hook").checked
+        antiTamper:$("tamper").checked, antiHook:$("hook").checked,
+        encryptStrings:$("encstr").checked, mutateNumbers:$("mutnum").checked,
+        engine:$("engine").value
       })});
     const j=await res.json();
     if(!j.ok){ throw new Error(j.error||"failed"); }
@@ -175,6 +196,7 @@ $("go").onclick=async()=>{
     $("pills").innerHTML=
       `<span class="pill">${inkb} KB in</span>`+
       `<span class="pill">${outkb} KB out</span>`+
+      ($("engine").value!=="none"?`<span class="pill">${$("engine").value}</span>`:"")+
       `<span class="pill">${$("layers").value} layers</span>`+
       ($("tamper").checked?`<span class="pill">anti-tamper</span>`:"")+
       ($("hook").checked?`<span class="pill">anti-hook</span>`:"");
@@ -228,11 +250,17 @@ class Handler(BaseHTTPRequestHandler):
             source = payload.get("source", "")
             if not source.strip():
                 raise ValueError("empty script")
+            engine = payload.get("engine", "none")
+            if engine not in vm_engine.ENGINES:
+                engine = "none"
+            staged = vm_engine.apply_engine(source, engine)
             result = obf_engine.obfuscate(
-                source,
+                staged,
                 layers=max(1, min(int(payload.get("layers", 3)), 6)),
                 anti_tamper=bool(payload.get("antiTamper", True)),
                 anti_hook=bool(payload.get("antiHook", False)),
+                encrypt_strings=bool(payload.get("encryptStrings", False)),
+                mutate_numbers=bool(payload.get("mutateNumbers", False)),
                 header=(payload.get("name") or None),
             )
             self._send(200, json.dumps({"ok": True, "result": result}),
