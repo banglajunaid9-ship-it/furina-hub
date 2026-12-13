@@ -14,7 +14,7 @@ local FALLBACK = { name = "Overpower (universal)", file = "overpower_hub.luau" }
 
 local GAMES = {
 	{ name = "Silent Assassins",        file = "furina_hub.luau",            places = { 103854444055060 } },
-	{ name = "Forsaken",                file = "forsaken_hub.luau",          places = { 83645629621104 } },
+	{ name = "Forsaken",                file = "dist/forsaken_hub.lua",      places = { 18687417158, 83645629621104 }, universes = { 6331902150 } },
 	{ name = "Throw Food For Animals",  file = "furina_animals_hub.luau",    places = { 120219252362013 } },
 	{ name = "Paper To Plane",          file = "furina_paperplane_hub.luau", places = { 132583639194663 }, universes = { 10771096080 } },
 	{ name = "San Diego Roleplay",      file = "furina_sandiego_hub.luau",   places = { 136020512003847 } },
